@@ -53,6 +53,7 @@ namespace GitHub.Runner.Worker
             jobContext.JobContext.Status = (jobContext.Result ?? TaskResult.Succeeded).ToActionResult();
             var scopeInputs = new Dictionary<string, PipelineContextData>(StringComparer.OrdinalIgnoreCase);
             bool checkPostJobActions = false;
+            bool jobStartedHookFailed = false;
             var dapDebugger = HostContext.GetService<IDapDebugger>();
             while (jobContext.JobSteps.Count > 0 || !checkPostJobActions)
             {
@@ -87,6 +88,14 @@ namespace GitHub.Runner.Worker
                 if (!step.ExecutionContext.IsBackground)
                 {
                     step.ExecutionContext.Start();
+                }
+
+                // A rejected job may only run the administrator's completion hook.
+                if (jobStartedHookFailed &&
+                    !(step is JobExtensionRunner { Data: JobHookData { Stage: ActionRunStage.Post } }))
+                {
+                    CompleteStep(step, TaskResult.Skipped, resultCode: "Job-started hook did not succeed.");
+                    continue;
                 }
 
                 // Expression functions
@@ -268,6 +277,14 @@ namespace GitHub.Runner.Worker
                             jobCancelRegister = null;
                         }
                     }
+                }
+
+                if (step is JobExtensionRunner { Data: JobHookData { Stage: ActionRunStage.Pre } } &&
+                    step.ExecutionContext.Result != TaskResult.Succeeded)
+                {
+                    jobStartedHookFailed = true;
+                    jobContext.Result = TaskResultUtil.MergeTaskResults(jobContext.Result, TaskResult.Failed);
+                    jobContext.JobContext.Status = jobContext.Result?.ToActionResult();
                 }
 
                 // Update the job result
