@@ -592,6 +592,94 @@ namespace GitHub.Runner.Common.Tests.Worker
             }
         }
 
+        [Theory]
+        [InlineData(TaskResult.Succeeded, false, null)]
+        [InlineData(TaskResult.Failed, false, null)]
+        [InlineData(TaskResult.Canceled, false, null)]
+        [InlineData(TaskResult.Skipped, false, null)]
+        [InlineData(TaskResult.Failed, true, null)]
+        [InlineData(TaskResult.Succeeded, false, TaskResult.Failed)]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        public async Task JobStartedHookGatesWorkflowSteps(TaskResult hookResult, bool throws, TaskResult? commandResult)
+        {
+            using (TestHostContext hc = CreateTestContext())
+            {
+                var hookContext = CreateStep(hc, TaskResult.Succeeded, "always()").Object.ExecutionContext;
+                bool hookRan = false;
+                var hook = new JobExtensionRunner((context, _) =>
+                {
+                    hookRan = true;
+                    if (throws)
+                    {
+                        throw new InvalidOperationException("Hook could not run.");
+                    }
+                    context.Result = hookResult;
+                    context.CommandResult = commandResult;
+                    return Task.CompletedTask;
+                }, "always()", "Set up runner", new JobHookData(ActionRunStage.Pre, "/hook.sh"))
+                {
+                    ExecutionContext = hookContext
+                };
+                var conditions = new[] { "success()", "always()", "!cancelled()", "failure()", "cancelled()", "success() || failure()" };
+                var workflowSteps = new[] { ActionRunStage.Pre, ActionRunStage.Main, ActionRunStage.Post }
+                    .SelectMany(stage => conditions.Select(condition =>
+                    {
+                        var step = CreateStep(hc, TaskResult.Succeeded, condition);
+                        step.Setup(x => x.Stage).Returns(stage);
+                        return step;
+                    })).ToArray();
+                bool completionHookRan = false;
+                var completionHook = new JobExtensionRunner((_, _) =>
+                {
+                    completionHookRan = true;
+                    return Task.CompletedTask;
+                }, "always()", "Complete runner", new JobHookData(ActionRunStage.Post, "/completed.sh"))
+                {
+                    ExecutionContext = CreateStep(hc, TaskResult.Succeeded, "always()").Object.ExecutionContext
+                };
+                bool containerSetupRan = false;
+                var containerSetup = new JobExtensionRunner((_, _) =>
+                {
+                    containerSetupRan = true;
+                    return Task.CompletedTask;
+                }, "always()", "Initialize containers", null)
+                {
+                    ExecutionContext = CreateStep(hc, TaskResult.Succeeded, "always()").Object.ExecutionContext
+                };
+                _ec.Setup(x => x.JobSteps).Returns(new Queue<IStep>(
+                    new IStep[] { hook, containerSetup }.Concat(workflowSteps
+                        .Where(step => step.Object.Stage != ActionRunStage.Post).Select(step => step.Object))));
+                _ec.Object.PostJobSteps.Push(completionHook);
+                foreach (var step in workflowSteps.Where(step => step.Object.Stage == ActionRunStage.Post))
+                {
+                    _ec.Object.PostJobSteps.Push(step.Object);
+                }
+
+                await _stepsRunner.RunAsync(_ec.Object);
+
+                bool accepted = hookResult == TaskResult.Succeeded && !throws && commandResult == null;
+                Assert.True(hookRan);
+                Assert.True(completionHookRan);
+                Assert.Equal(accepted, containerSetupRan);
+                Assert.Equal(accepted ? TaskResult.Succeeded : TaskResult.Failed,
+                    _ec.Object.Result ?? TaskResult.Succeeded);
+                foreach (var step in workflowSteps)
+                {
+                    bool shouldRun = accepted && step.Object.Condition != "failure()" && step.Object.Condition != "cancelled()";
+                    step.Verify(x => x.RunAsync(), shouldRun ? Times.Once() : Times.Never());
+                    if (!accepted)
+                    {
+                        Assert.Equal(TaskResult.Skipped, step.Object.ExecutionContext.Result);
+                    }
+                }
+                if (!accepted)
+                {
+                    Assert.Equal(TaskResult.Skipped, containerSetup.ExecutionContext.Result);
+                }
+            }
+        }
+
         private Mock<IActionRunner> CreateStep(TestHostContext hc, TaskResult result, string condition, Boolean continueOnError = false, MappingToken env = null, string name = "Test", bool setOutput = false, string contextName = null)
         {
             // Setup the step.

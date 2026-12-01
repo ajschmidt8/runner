@@ -60,6 +60,7 @@ While a self hosted runner admin can [set env variables](https://docs.github.com
 
 ### Exit codes
 These are **synchronous** hooks, so they will block job execution while they are being run. Exit code 0 will indicate a successful run of the hook and we will proceed with the job, any other exit code will fail the job with an appropriate annotation.
+- If the job-started hook does not succeed, remaining user-provided steps are skipped regardless of their conditions, including `always()`, `!cancelled()`, and `failure()`. This includes action pre/main/post steps and container-start steps. The administrator's job-completed hook can still run. Action downloads and job setup occur before the job-started hook.
 - There will be no support for `continue-on-error`
 
 ## Key Decisions
